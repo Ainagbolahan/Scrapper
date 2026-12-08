@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Web Listing Finder</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+  <div class="max-w-6xl mx-auto px-4 py-10">
+
+    <!-- Header -->
+    <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-8">
+      <div>
+        <h1 class="text-2xl font-bold text-white">Web Listing Finder</h1>
+        <p class="text-slate-400 text-sm mt-1">
+          Describe what you want to buy. The scanner searches the web, reads each page, and keeps only matching listings.
+        </p>
+      </div>
+      <div class="flex gap-3">
+        <a
+          href="/api/export.csv"
+          id="exportBtn"
+          class="hidden px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition"
+        >
+          Download CSV
+        </a>
+        <button
+          id="startBtn"
+          onclick="startScrape()"
+          class="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold transition"
+        >
+          Run web scan
+        </button>
+      </div>
+    </div>
+
+    <!-- Search form -->
+    <div class="bg-slate-900 border border-slate-800 rounded-xl p-5 mb-6 space-y-4">
+      <div>
+        <label for="searchTerm" class="block text-sm font-medium text-slate-300 mb-1">
+          What are you looking for?
+        </label>
+        <input
+          id="searchTerm"
+          type="text"
+          maxlength="200"
+          value="2022 Yamaha Tracer 9 GT complete engine (MTT890 / MTT9GT, 890cc CP3)"
+          placeholder="e.g. used Canon EOS R6 body, 2019 Honda CB500X exhaust"
+          class="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-sm text-slate-200 focus:outline-none focus:border-blue-500"
+        />
+        <p class="text-xs text-slate-500 mt-1">Be specific: include brand, model, year and part type.</p>
+      </div>
+
+      <div>
+        <label for="criteria" class="block text-sm font-medium text-slate-300 mb-1">
+          Extra rules (optional)
+        </label>
+        <textarea
+          id="criteria"
+          rows="2"
+          maxlength="500"
+          placeholder="e.g. ignore covers and whole bikes; under 1500 USD; EU sellers only"
+          class="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-sm text-slate-200 focus:outline-none focus:border-blue-500"
+        >Ignore covers, gaskets, guards, and whole motorcycles.</textarea>
+      </div>
+
+      <div class="flex flex-col sm:flex-row sm:items-end gap-4">
+        <div>
+          <label for="perQuery" class="block text-sm font-medium text-slate-300 mb-1">
+            Results per search query
+          </label>
+          <select
+            id="perQuery"
+            onchange="updateEstimate()"
+            class="bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-blue-500"
+          >
+            <option value="10" selected>10</option>
+            <option value="20">20</option>
+            <option value="30">30</option>
+          </select>
+        </div>
+        <label class="flex items-center gap-2 text-sm text-slate-300 pb-2.5">
+          <input id="inStockOnly" type="checkbox" checked class="accent-blue-500" />
+          Only show items in stock
+        </label>
+        <p id="estimate" class="text-xs text-slate-500 sm:ml-auto pb-2.5"></p>
+      </div>
+
+      <details class="group">
+        <summary class="cursor-pointer text-sm text-slate-400 hover:text-slate-200">
+          Advanced: write your own search queries
+        </summary>
+        <textarea
+          id="queriesInput"
+          rows="4"
+          oninput="updateEstimate()"
+          placeholder="One query per line. Leave blank to generate 4 queries automatically from what you are looking for."
+          class="mt-3 w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-sm text-slate-200 focus:outline-none focus:border-blue-500"
+        ></textarea>
+        <p class="text-xs text-slate-500 mt-1">Up to 8 queries.</p>
+      </details>
+    </div>
+
+    <!-- Progress -->
+    <div id="statusBox" class="bg-slate-900 border border-slate-800 rounded-xl p-5 mb-6">
+      <div class="flex justify-between text-sm mb-2 gap-4">
+        <span id="statusText" class="text-slate-300">Ready to scan.</span>
+        <span id="progressCount" class="text-slate-400 font-mono whitespace-nowrap">0 / 0</span>
+      </div>
+      <div class="w-full bg-slate-800 rounded-full h-2.5 overflow-hidden">
+        <div
+          id="progressBar"
+          class="bg-blue-500 h-2.5 rounded-full transition-all duration-300"
+          style="width: 0%"
+        ></div>
+      </div>
+      <p id="statsText" class="text-xs text-slate-500 mt-2"></p>
+    </div>
+
+    <!-- Results -->
+    <div class="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="border-b border-slate-800 bg-slate-900/60 text-xs text-slate-400">
+              <th class="py-3.5 px-4">Listing</th>
+              <th class="py-3.5 px-4">Price</th>
+              <th class="py-3.5 px-4">Year</th>
+              <th class="py-3.5 px-4">Mileage</th>
+              <th class="py-3.5 px-4">Condition</th>
+              <th class="py-3.5 px-4">Location</th>
+              <th class="py-3.5 px-4">Details</th>
+              <th class="py-3.5 px-4 text-right">Link</th>
+            </tr>
+          </thead>
+          <tbody id="resultsBody" class="divide-y divide-slate-800 text-sm"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <p class="text-xs text-slate-600 mt-6">
+      Results are AI-extracted from public web pages and can be wrong. Check each listing and the seller before buying.
+    </p>
+  </div>
+
+  <script>
+    const AUTO_QUERY_COUNT = 4; // must match build_queries() in app.py
+    let pollInterval = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function getQueries() {
+      return $("queriesInput").value.split("\n").map(q => q.trim()).filter(Boolean);
+    }
+
+    function updateEstimate() {
+      const queryCount = getQueries().length || AUTO_QUERY_COUNT;
+      const pages = Math.ceil(Number($("perQuery").value) / 10);
+      $("estimate").textContent =
+        `Uses up to ${queryCount * pages} SerpApi searches per scan.`;
+    }
+
+    async function startScrape() {
+      const searchTerm = $("searchTerm").value.trim();
+      if (searchTerm.length < 3) {
+        alert("Describe what you are looking for (at least 3 characters).");
+        return;
+      }
+      const queries = getQueries();
+      if (queries.length > 8) {
+        alert("Please use 8 search queries or fewer.");
+        return;
+      }
+
+      const startBtn = $("startBtn");
+      startBtn.disabled = true;
+
+      try {
+        const res = await fetch("/api/scrape", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            search_term: searchTerm,
+            criteria: $("criteria").value.trim(),
+            queries,
+            results_per_query: Number($("perQuery").value),
+            in_stock_only: $("inStockOnly").checked
+          })
+        });
+        if (!res.ok) {
+          let msg = "Failed to start the scan.";
+          try {
+            const err = await res.json();
+            msg = typeof err.detail === "string"
+              ? err.detail
+              : "Please check your inputs and try again.";
+          } catch (_) {}
+          alert(msg);
+          startBtn.disabled = false;
+          return;
+        }
+        $("exportBtn").classList.add("hidden");
+        startPolling();
+      } catch (e) {
+        alert("Network error starting the scan. If the server was idle, wait a moment and try again.");
+        startBtn.disabled = false;
+      }
+    }
+
+    function startPolling() {
+      if (pollInterval) clearInterval(pollInterval);
+      pollInterval = setInterval(fetchStatus, 2500);
+      fetchStatus();
+    }
+
+    function stopPolling() {
+      if (pollInterval) clearInterval(pollInterval);
+      pollInterval = null;
+    }
+
+    async function fetchStatus() {
+      let data;
+      try {
+        const res = await fetch("/api/status");
+        if (!res.ok) throw new Error("bad status");
+        data = await res.json();
+      } catch (e) {
+        $("statusText").textContent =
+          "Cannot reach the server. If it was idle it may be waking up; retrying...";
+        return;
+      }
+
+      $("statusText").textContent = data.message;
+      $("progressCount").textContent = `${data.progress} / ${data.total}`;
+      const pct = data.total > 0 ? Math.round((data.progress / data.total) * 100) : 0;
+      $("progressBar").style.width = `${pct}%`;
+
+      const s = data.stats || {};
+      $("statsText").textContent =
+        data.status === "idle"
+          ? ""
+          : `Pages read: ${s.pages_ok || 0} | Pages skipped or unreadable: ${s.pages_failed || 0}`;
+
+      renderResults(data.results, data.status);
+
+      if (data.status === "running") {
+        $("startBtn").disabled = true;
+        if (!pollInterval) startPolling();
+      } else {
+        $("startBtn").disabled = false;
+        stopPolling();
+      }
+    }
+
+    function messageRow(text) {
+      return `<tr><td colspan="8" class="py-8 text-center text-slate-500">${escapeHtml(text)}</td></tr>`;
+    }
+
+    function renderResults(listings, status) {
+      const tbody = $("resultsBody");
+      const exportBtn = $("exportBtn");
+
+      if (!listings || listings.length === 0) {
+        exportBtn.classList.add("hidden");
+        tbody.innerHTML = messageRow(
+          status === "running" ? "Scanning... matching listings appear here as they are found."
+          : status === "idle" ? "No scan yet. Describe what you want and click Run web scan."
+          : "No matching listings found. Try different wording or fewer extra rules."
+        );
+        return;
+      }
+
+      exportBtn.classList.remove("hidden");
+      tbody.innerHTML = listings.map(item => {
+        const url = safeUrl(item.url);
+        const price = item.price != null
+          ? `${Number(item.price).toLocaleString()} ${escapeHtml(item.currency || "")}`
+          : "Ask seller";
+        const link = url
+          ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"
+               class="text-blue-400 hover:text-blue-300 underline font-medium">Open listing</a>`
+          : "-";
+        return `
+          <tr class="hover:bg-slate-800/40 transition">
+            <td class="py-3.5 px-4 font-medium text-white max-w-xs truncate" title="${escapeHtml(item.title)}">
+              ${escapeHtml(item.title)}
+            </td>
+            <td class="py-3.5 px-4 text-emerald-400 font-semibold whitespace-nowrap">${price}</td>
+            <td class="py-3.5 px-4 text-slate-300">${escapeHtml(item.year || "-")}</td>
+            <td class="py-3.5 px-4 text-slate-300">${escapeHtml(item.mileage || "-")}</td>
+            <td class="py-3.5 px-4 text-slate-300">${escapeHtml(item.condition || "-")}</td>
+            <td class="py-3.5 px-4 text-slate-300">${escapeHtml(item.seller_location || "-")}</td>
+            <td class="py-3.5 px-4 text-slate-300 max-w-xs truncate" title="${escapeHtml(item.details || "")}">
+              ${escapeHtml(item.details || "-")}
+            </td>
+            <td class="py-3.5 px-4 text-right whitespace-nowrap">${link}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    function safeUrl(u) {
+      try {
+        const p = new URL(u);
+        return p.protocol === "http:" || p.protocol === "https:" ? p.href : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    updateEstimate();
+    fetchStatus(); // restores results and resumes polling if a scan is running
+  </script>
+</body>
+</html>
