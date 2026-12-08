@@ -8,6 +8,7 @@ import csv
 import io
 import os
 import random
+import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -19,6 +20,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field, field_validator
 from serpapi import GoogleSearch
@@ -28,6 +30,14 @@ STATIC_DIR = BASE_DIR / "static"
 
 # Gemini model names are retired regularly, so the model is set by env var.
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+# Lighter backup model, tried when the main one is overloaded or unavailable.
+# Set GEMINI_FALLBACK_MODEL to an empty value to turn the fallback off.
+GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
+# HTTP codes that are temporary: wait and retry instead of giving up.
+RETRYABLE_CODES = {429, 500, 502, 503, 504}
+MAX_RETRIES = 4  # retries per model, with growing waits (about 2, 4, 8, 16 s)
+# Stop the scan if this many pages in a row fail because Gemini is overloaded.
+MAX_CONSECUTIVE_TRANSIENT = 5
 # Upper bound on pages scanned per job (protects runtime and API cost).
 MAX_URLS = int(os.environ.get("MAX_URLS", "60"))
 MAX_PAGE_BYTES = 5_000_000
@@ -53,7 +63,13 @@ def fresh_state() -> dict:
         "message": "Ready to scan.",
         "target": "",
         "results": [],
-        "stats": {"pages_ok": 0, "pages_failed": 0, "ai_ok": 0, "ai_errors": 0},
+        "stats": {
+            "pages_ok": 0,
+            "pages_failed": 0,
+            "ai_ok": 0,
+            "ai_errors": 0,
+            "ai_skipped": 0,
+        },
     }
 
 
@@ -220,16 +236,9 @@ async def fetch_page(client: httpx.AsyncClient, url: str):
 
 
 # --- AI extraction ---
-def parse_with_gemini(
-    gemini_client: genai.Client,
-    source_url: str,
-    text: str,
-    links: list[str],
-    target: str,
-    criteria: str,
-) -> tuple[Optional[PageExtractionResult], Optional[str]]:
+def build_prompt(source_url: str, text: str, links: list[str], target: str, criteria: str) -> str:
     links_block = "\n".join(links) if links else "None"
-    prompt = (
+    return (
         "You extract product listings from a webpage.\n"
         f"TARGET (what the user wants): {target}\n"
         f"EXTRA RULES: {criteria or 'None'}\n\n"
@@ -242,27 +251,63 @@ def parse_with_gemini(
         f"--- CANDIDATE LINKS ---\n{links_block}\n\n"
         f"--- PAGE TEXT START ---\n{text[:16000]}\n--- PAGE TEXT END ---"
     )
-    try:
-        resp = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=PageExtractionResult,
-                temperature=0.0,
-            ),
-        )
-        if resp.text:
-            return PageExtractionResult.model_validate_json(resp.text), None
-        return None, "empty response"
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+
+
+def parse_with_gemini(
+    gemini_client: genai.Client,
+    source_url: str,
+    text: str,
+    links: list[str],
+    target: str,
+    criteria: str,
+) -> tuple[Optional[PageExtractionResult], Optional[str], bool]:
+    """Returns (result, error, transient).
+
+    transient=True means Gemini was overloaded or rate limited (503, 429, ...), not
+    that the key or model name is wrong.
+    """
+    prompt = build_prompt(source_url, text, links, target, criteria)
+    models = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK_MODEL)
+
+    last_error, any_transient = "unknown error", False
+    for model in models:
+        for attempt in range(MAX_RETRIES + 1):
+            try:
+                resp = gemini_client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=PageExtractionResult,
+                        temperature=0.0,
+                    ),
+                )
+                if resp.text:
+                    return PageExtractionResult.model_validate_json(resp.text), None, False
+                return None, "empty response", False
+            except genai_errors.APIError as exc:
+                last_error = f"{model}: {type(exc).__name__}: {exc}"
+                transient = getattr(exc, "code", None) in RETRYABLE_CODES
+                any_transient = any_transient or transient
+                if not transient:
+                    break  # bad key / model name / request: retrying will not help
+                if attempt < MAX_RETRIES:
+                    time.sleep(2 ** (attempt + 1) + random.uniform(0, 1))
+            except Exception as exc:
+                return None, f"{type(exc).__name__}: {exc}", False
+        # try the next model (if any) after this one failed
+    # If the main model was only overloaded, treat the failure as temporary even when the
+    # backup model also failed for another reason.
+    return None, last_error, any_transient
 
 
 # --- Pipeline ---
 async def run_scrape_pipeline(req: ScrapeRequest):
     stats = job_state["stats"]
     last_ai_error = ""
+    consecutive_transient = 0
     try:
         queries = req.queries or build_queries(req.search_term)
         job_state["message"] = "Searching the web via SerpApi..."
@@ -290,7 +335,7 @@ async def run_scrape_pipeline(req: ScrapeRequest):
                 text, links, _note = await fetch_page(http_client, url)
                 if text and len(text) >= 150:
                     stats["pages_ok"] += 1
-                    extracted, err = await asyncio.to_thread(
+                    extracted, err, transient = await asyncio.to_thread(
                         parse_with_gemini,
                         gemini_client,
                         url,
@@ -302,13 +347,26 @@ async def run_scrape_pipeline(req: ScrapeRequest):
                     if err:
                         stats["ai_errors"] += 1
                         last_ai_error = err
-                        if stats["ai_errors"] >= 3 and stats["ai_ok"] == 0:
-                            raise RuntimeError(
-                                "Gemini keeps failing. Check GEMINI_API_KEY and GEMINI_MODEL. "
-                                f"Last error: {last_ai_error[:200]}"
-                            )
+                        if transient:
+                            stats["ai_skipped"] += 1
+                            consecutive_transient += 1
+                            if consecutive_transient >= MAX_CONSECUTIVE_TRANSIENT:
+                                raise RuntimeError(
+                                    "Gemini is overloaded right now, so the scan was stopped. "
+                                    "Found results so far are kept. Try again in a few minutes, "
+                                    "or set GEMINI_FALLBACK_MODEL. "
+                                    f"Last error: {last_ai_error[:160]}"
+                                )
+                        else:
+                            consecutive_transient = 0
+                            if stats["ai_errors"] >= 3 and stats["ai_ok"] == 0:
+                                raise RuntimeError(
+                                    "Gemini keeps failing. Check GEMINI_API_KEY and GEMINI_MODEL. "
+                                    f"Last error: {last_ai_error[:200]}"
+                                )
                     else:
                         stats["ai_ok"] += 1
+                        consecutive_transient = 0
                     for item in (extracted.listings if extracted else []):
                         if not item.is_match:
                             continue
@@ -333,6 +391,11 @@ async def run_scrape_pipeline(req: ScrapeRequest):
             f"Completed. Found {found} matching listing(s) on {stats['pages_ok']} readable pages "
             f"({stats['pages_failed']} pages could not be read)."
         )
+        if stats["ai_skipped"]:
+            job_state["message"] += (
+                f" {stats['ai_skipped']} page(s) were skipped because Gemini was overloaded, "
+                "so results may be incomplete. Run the scan again to retry."
+            )
     except Exception as exc:
         job_state["status"] = "error"
         job_state["message"] = f"Error: {exc}"
